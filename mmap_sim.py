@@ -1,40 +1,98 @@
 #!/usr/bin/env python3
-"""Memory-Mapped File Simulator — page-faulting virtual memory over files."""
-import os
+"""mmap_sim - Memory-mapped file I/O simulator with page management."""
+import sys, math
 
-class MMapSim:
-    PAGE_SIZE = 4096
-    def __init__(self, filename, size):
-        self.filename = filename; self.size = size
-        self.pages = {}; self.dirty = set()
-        if not os.path.exists(filename):
-            with open(filename, 'wb') as f: f.write(b'\0' * size)
-    def _load_page(self, pn):
-        if pn not in self.pages:
-            with open(self.filename, 'rb') as f:
-                f.seek(pn * self.PAGE_SIZE)
-                self.pages[pn] = bytearray(f.read(self.PAGE_SIZE) or b'\0' * self.PAGE_SIZE)
+class Page:
+    def __init__(self, offset, size):
+        self.offset = offset
+        self.size = size
+        self.data = bytearray(size)
+        self.dirty = False
+
+class MMapFile:
+    def __init__(self, data=b"", page_size=64):
+        self.page_size = page_size
+        self.file_data = bytearray(data)
+        self.pages = {}
+        self.access_order = []
+
+    def _load_page(self, page_num):
+        if page_num not in self.pages:
+            offset = page_num * self.page_size
+            page = Page(offset, self.page_size)
+            end = min(offset + self.page_size, len(self.file_data))
+            if offset < len(self.file_data):
+                page.data[:end - offset] = self.file_data[offset:end]
+            self.pages[page_num] = page
+        if page_num in self.access_order:
+            self.access_order.remove(page_num)
+        self.access_order.append(page_num)
+        return self.pages[page_num]
+
     def read(self, offset, length):
         result = bytearray()
-        while len(result) < length:
-            pn = offset // self.PAGE_SIZE; self._load_page(pn)
-            po = offset % self.PAGE_SIZE
-            chunk = min(length - len(result), self.PAGE_SIZE - po)
-            result.extend(self.pages[pn][po:po+chunk]); offset += chunk
+        while length > 0:
+            pn = offset // self.page_size
+            po = offset % self.page_size
+            page = self._load_page(pn)
+            chunk = min(length, self.page_size - po)
+            result.extend(page.data[po:po + chunk])
+            offset += chunk
+            length -= chunk
         return bytes(result)
+
     def write(self, offset, data):
-        for i, b in enumerate(data):
-            pn = (offset + i) // self.PAGE_SIZE; self._load_page(pn)
-            self.pages[pn][(offset + i) % self.PAGE_SIZE] = b; self.dirty.add(pn)
+        i = 0
+        while i < len(data):
+            pn = (offset + i) // self.page_size
+            po = (offset + i) % self.page_size
+            page = self._load_page(pn)
+            chunk = min(len(data) - i, self.page_size - po)
+            page.data[po:po + chunk] = data[i:i + chunk]
+            page.dirty = True
+            i += chunk
+        needed = offset + len(data)
+        if needed > len(self.file_data):
+            self.file_data.extend(b"\x00" * (needed - len(self.file_data)))
+
     def flush(self):
-        with open(self.filename, 'r+b') as f:
-            for pn in self.dirty: f.seek(pn * self.PAGE_SIZE); f.write(self.pages[pn])
-        self.dirty.clear()
-    def close(self): self.flush()
+        flushed = 0
+        for pn, page in self.pages.items():
+            if page.dirty:
+                offset = page.offset
+                end = min(offset + self.page_size, len(self.file_data))
+                self.file_data[offset:end] = page.data[:end - offset]
+                page.dirty = False
+                flushed += 1
+        return flushed
+
+    def evict_lru(self):
+        for pn in list(self.access_order):
+            page = self.pages[pn]
+            if page.dirty:
+                self.file_data[page.offset:page.offset + page.size] = page.data
+            del self.pages[pn]
+            self.access_order.remove(pn)
+            return pn
+        return None
+
+def test():
+    m = MMapFile(b"Hello, World! This is a test of mmap simulation.", page_size=16)
+    assert m.read(0, 5) == b"Hello"
+    assert m.read(7, 5) == b"World"
+    m.write(0, b"HELLO")
+    assert m.read(0, 5) == b"HELLO"
+    assert m.pages[0].dirty
+    flushed = m.flush()
+    assert flushed >= 1
+    assert m.file_data[:5] == bytearray(b"HELLO")
+    m.write(100, b"extended")
+    assert len(m.file_data) >= 108
+    assert m.read(100, 8) == b"extended"
+    evicted = m.evict_lru()
+    assert evicted is not None
+    assert len(m.pages) < len(m.access_order) + 1
+    print("All tests passed!")
 
 if __name__ == "__main__":
-    m = MMapSim("/tmp/mmap_test.bin", 8192)
-    m.write(0, b"Hello at offset 0"); m.write(4100, b"Page 2 data")
-    print(f"Read @0: {m.read(0, 17)}"); print(f"Read @4100: {m.read(4100, 11)}")
-    print(f"Pages loaded: {len(m.pages)}, Dirty: {len(m.dirty)}")
-    m.close(); os.unlink("/tmp/mmap_test.bin")
+    test() if "--test" in sys.argv else print("mmap_sim: Memory-mapped file simulator. Use --test")
